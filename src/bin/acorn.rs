@@ -457,6 +457,14 @@ enum Command {
         )]
         save_results: bool,
 
+        /// Save partial results to the cache even when some goals fail search,
+        /// so a later run resumes incrementally instead of re-searching everything.
+        #[clap(
+            long = "save-partial",
+            help = "Save proved goals' certificates even if the build has search failures."
+        )]
+        save_partial: bool,
+
         /// Search for a proof at a specific line number (requires target)
         #[clap(
             long = "line",
@@ -939,6 +947,7 @@ async fn main() {
             read_only,
             force_search,
             save_results,
+            save_partial,
             line_flag,
             goal,
             fail_fast,
@@ -998,6 +1007,10 @@ async fn main() {
                 println!("Error: {}", e);
                 std::process::exit(1);
             }
+            if read_only && save_partial {
+                println!("Error: --read-only cannot be used with --save-partial");
+                std::process::exit(1);
+            }
 
             let verify_jobs = jobs.unwrap_or_else(default_jobs);
             if verify_jobs == 0 {
@@ -1048,6 +1061,7 @@ async fn main() {
             verifier.builder.check_jobs = verify_jobs;
             verifier.builder.shallow_search = shallow;
             verifier.exit_on_warning = fail_fast;
+            verifier.save_partial = save_partial;
             if let Some(t) = timeout {
                 verifier.builder.timeout_secs = t;
             }

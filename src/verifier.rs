@@ -338,6 +338,11 @@ pub struct Verifier {
     /// Events collected during verification
     events: Rc<RefCell<Vec<BuildEvent>>>,
 
+    /// When set, save the partial build cache (proved goals' certificates)
+    /// even if the build has search failures, enabling incremental search
+    /// across repeated verify runs.
+    pub save_partial: bool,
+
     /// The builder for verification
     pub builder: Builder<'static>,
 
@@ -433,6 +438,7 @@ impl Verifier {
             line_selection: None,
             goal_index: None,
             exit_on_warning: false,
+            save_partial: false,
             events,
             builder,
             setup_time: setup_start.elapsed(),
@@ -793,9 +799,12 @@ impl Verifier {
             events,
         };
 
-        // Update the build cache if the build was successful
+        // Update the build cache if the build was successful, or if save_partial
+        // is set (saves the proved goals' certificates even when other goals
+        // failed search, so the next run resumes incrementally instead of
+        // re-searching everything).
         // Pass is_partial_build flag: true if we have a specific target, false for full build
-        if !self.builder.status.is_error() {
+        if !self.builder.status.is_error() || self.save_partial {
             if let Some(build_cache) = self.builder.take_build_cache() {
                 unsafe {
                     (*self.project_ptr).update_build_cache(build_cache, is_partial_build);
