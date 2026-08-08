@@ -3892,6 +3892,12 @@ impl<'a> TraceChecker<'a> {
                             })
                             .collect();
                         let reduced = sources.iter().any(|source| {
+                            let matches = |candidate: &Clause| {
+                                candidate == &result
+                                    || candidate == &generic
+                                    || candidate == &specialized
+                                    || canonical_targets.contains(candidate)
+                            };
                             self.checker
                                 .apply_boolean_reduction_for_trace(
                                     source,
@@ -3899,12 +3905,43 @@ impl<'a> TraceChecker<'a> {
                                     literal_index,
                                     &self.kernel_context,
                                 )
-                                .is_some_and(|candidate| {
-                                    candidate == result
-                                        || candidate == generic
-                                        || candidate == specialized
-                                        || canonical_targets.contains(&candidate)
-                                })
+                                .is_some_and(|c| matches(&c))
+                                || {
+                                    // Boolean equality/inequality reductions come in
+                                    // contrapositive pairs (e.g. BooleanEqualityLeftOrNotRight
+                                    // vs BooleanEqualityNotLeftOrRight). The trace records one
+                                    // orientation, but the recomputed reduction can produce the
+                                    // other (logically equivalent) orientation when the
+                                    // elaborated source clause's literal order differs (e.g.
+                                    // after module moves change sugar elaboration). Accept the
+                                    // paired orientation as well — the step still derives the
+                                    // recorded result from the premise.
+                                    let paired = match kind {
+                                        BooleanReductionKind::BooleanEqualityLeftOrNotRight => {
+                                            Some(BooleanReductionKind::BooleanEqualityNotLeftOrRight)
+                                        }
+                                        BooleanReductionKind::BooleanEqualityNotLeftOrRight => {
+                                            Some(BooleanReductionKind::BooleanEqualityLeftOrNotRight)
+                                        }
+                                        BooleanReductionKind::BooleanInequalityNotLeftOrNotRight => {
+                                            Some(BooleanReductionKind::BooleanInequalityLeftOrRight)
+                                        }
+                                        BooleanReductionKind::BooleanInequalityLeftOrRight => {
+                                            Some(BooleanReductionKind::BooleanInequalityNotLeftOrNotRight)
+                                        }
+                                        _ => None,
+                                    };
+                                    paired.is_some_and(|paired_kind| {
+                                        self.checker
+                                            .apply_boolean_reduction_for_trace(
+                                                source,
+                                                paired_kind,
+                                                literal_index,
+                                                &self.kernel_context,
+                                            )
+                                            .is_some_and(|c| matches(&c))
+                                    })
+                                }
                         });
                         if !reduced {
                             let source_debug = sources
