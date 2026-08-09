@@ -123,19 +123,19 @@ impl ModuleExport {
     pub fn from_lowered(
         bindings: BindingMap,
         lowered: &LoweredModule,
-        usage_mode: UsageMode,
+        _usage_mode: UsageMode,
     ) -> Self {
+        // Always export the full (Prove) fact representation. Certificate
+        // checking must see exactly the same imported facts as verification so
+        // the replay context (clause database, normalization) is identical
+        // between `verify` and `check`; otherwise a certificate that replays
+        // under `verify` can fail under `check` when the imported-fact
+        // representation differs (the check-only assumption-clause form is a
+        // different elaboration surface than the lowered fact form).
         let facts = lowered
             .module_fact_ids
             .iter()
-            .map(|id| match usage_mode {
-                UsageMode::Check => {
-                    ExportedFact::Check(Arc::new(CheckExportFact::from_lowered(lowered.fact(*id))))
-                }
-                UsageMode::Verify | UsageMode::Ide => {
-                    ExportedFact::Prove(Arc::clone(&lowered.facts[id.0]))
-                }
-            })
+            .map(|id| ExportedFact::Prove(Arc::clone(&lowered.facts[id.0])))
             .collect();
         Self::new(
             lowered.module_id,

@@ -2896,22 +2896,20 @@ impl<'a> Builder<'a> {
 
         if !lowered.is_empty() {
             self.module_proving_started(target.clone());
-            let processor = if self.check_mode {
-                Processor::with_imports_for_checking(
-                    Some(self.cancellation_token.clone()),
-                    &lowered.initial_bindings,
-                    self.project(),
-                )?
-            } else {
-                Processor::with_imports_and_scoring_config(
-                    Some(self.cancellation_token.clone()),
-                    &lowered.initial_bindings,
-                    self.project(),
-                    self.scoring_config
-                        .clone()
-                        .with_store_scored_features(self.trace_writer.is_some()),
-                )?
-            };
+            // Use the same processor shape for check and verify (prover-backed,
+            // full fact representation) so certificate replay sees an identical
+            // imported-fact context in both modes. The check-only processor used
+            // a different (check-export) fact surface, which made `verify` and
+            // `check --strict` disagree on replayability of the same certificate
+            // (see lowered_module.rs / from_lowered).
+            let processor = Processor::with_imports_and_scoring_config(
+                Some(self.cancellation_token.clone()),
+                &lowered.initial_bindings,
+                self.project(),
+                self.scoring_config
+                    .clone()
+                    .with_store_scored_features(self.trace_writer.is_some()),
+            )?;
             let mut processor = Rc::new(processor);
             let mut eval_skip_tail = EvalSkipTail::new(self.eval_max_skip());
             self.verify_lowered_items(
