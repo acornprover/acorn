@@ -357,7 +357,25 @@ impl Verifier {
         config: ProjectConfig,
         target: Option<String>,
     ) -> Result<Self, VerifierSetupError> {
-        Self::new_inner(start_path, config, target, None, false, false)
+        Self::new_with_lib_roots(start_path, config, target, Vec::new())
+    }
+
+    /// Like [`Verifier::new`], but with additional library roots supplied by the CLI.
+    pub fn new_with_lib_roots(
+        start_path: PathBuf,
+        config: ProjectConfig,
+        target: Option<String>,
+        extra_lib_roots: Vec<PathBuf>,
+    ) -> Result<Self, VerifierSetupError> {
+        Self::new_inner(
+            start_path,
+            config,
+            target,
+            None,
+            false,
+            false,
+            extra_lib_roots,
+        )
     }
 
     pub fn new_for_check(
@@ -366,7 +384,26 @@ impl Verifier {
         target: Option<String>,
     ) -> Result<Self, VerifierSetupError> {
         config.usage_mode = UsageMode::Check;
-        Self::new_inner(start_path, config, target, None, true, true)
+        Self::new_inner(start_path, config, target, None, true, true, Vec::new())
+    }
+
+    /// Like [`Verifier::new_for_check`], but with additional library roots supplied by the CLI.
+    pub fn new_for_check_with_lib_roots(
+        start_path: PathBuf,
+        mut config: ProjectConfig,
+        target: Option<String>,
+        extra_lib_roots: Vec<PathBuf>,
+    ) -> Result<Self, VerifierSetupError> {
+        config.usage_mode = UsageMode::Check;
+        Self::new_inner(
+            start_path,
+            config,
+            target,
+            None,
+            true,
+            true,
+            extra_lib_roots,
+        )
     }
 
     fn new_inner(
@@ -376,9 +413,11 @@ impl Verifier {
         stdin_override: Option<&str>,
         include_surface_check_dirs: bool,
         surface_check_explicit_targets: bool,
+        extra_lib_roots: Vec<PathBuf>,
     ) -> Result<Self, VerifierSetupError> {
         let setup_start = std::time::Instant::now();
-        let mut project = Project::new_local(&start_path, config.clone())?;
+        let mut project =
+            Project::new_local_with_lib_roots(&start_path, &extra_lib_roots, config.clone())?;
         let cache_load_time = project.cache_load_time;
         let mut normalized_target = target.clone();
 
@@ -448,7 +487,15 @@ impl Verifier {
         target: Option<String>,
         stdin_override: Option<&str>,
     ) -> Result<Self, VerifierSetupError> {
-        Self::new_inner(start_path, config, target, stdin_override, false, false)
+        Self::new_inner(
+            start_path,
+            config,
+            target,
+            stdin_override,
+            false,
+            false,
+            Vec::new(),
+        )
     }
 
     fn project_mut(&mut self) -> &mut Project {

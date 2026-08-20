@@ -59,11 +59,13 @@ pub struct Project {
     // Flags that affect project behavior
     pub config: ProjectConfig,
 
-    // The source directory of the library.
-    // This is used to resolve all imports.
-    // Note that it may be different from the editor root, which is where the user is working.
-    // Set to "/mock" for mock projects.
-    src_dir: PathBuf,
+    // The source directories of the library, in resolution order.
+    // A module `a.b.c` resolves to `<src_dirs[i]>/a/b/c.ac` for the first root that
+    // contains it; a module name must exist in exactly one root.
+    // The first root is the primary source directory of the project.
+    // Note that roots may be different from the editor root, which is where the user is working.
+    // Set to ["/mock"] for mock projects.
+    src_dirs: Vec<PathBuf>,
 
     // The directory where build artifacts are stored
     pub build_dir: PathBuf,
@@ -179,6 +181,26 @@ fn path_has_certs_component(path: &Path) -> bool {
         .any(|component| component.as_os_str() == CERTS_DIR)
 }
 
+/// Computes the module name for a source path relative to its library root,
+/// mirroring the naming rules of `descriptor_from_path` without validation.
+/// Returns None for non-module files (e.g. `interface.ac` at the root).
+fn module_name_for_source_path(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let mut parts = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    let last = parts.pop()?;
+    match last.as_str() {
+        PACKAGE_INTERFACE_FILE => {}
+        _ => parts.push(last.strip_suffix(".ac")?.to_string()),
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("."))
+}
+
 #[derive(Clone)]
 struct PackageSignature {
     text: String,
@@ -210,6 +232,7 @@ pub enum ProjectViewModule<'a> {
 pub struct ProjectView {
     config: ProjectConfig,
     src_dir: Arc<PathBuf>,
+    src_dirs: Arc<Vec<PathBuf>>,
     build_dir: Arc<PathBuf>,
     surface_check_dirs: Arc<Vec<PathBuf>>,
     build_cache: Arc<BuildCache>,
@@ -277,7 +300,8 @@ impl ProjectView {
 
         Self {
             config: project.config.clone(),
-            src_dir: Arc::new(project.src_dir.clone()),
+            src_dir: Arc::new(project.src_dirs[0].clone()),
+            src_dirs: Arc::new(project.src_dirs.clone()),
             build_dir: Arc::new(project.build_dir.clone()),
             surface_check_dirs: Arc::new(project.surface_check_dirs.clone()),
             build_cache: Arc::clone(&project.build_cache),
@@ -311,6 +335,11 @@ impl ProjectView {
 
     pub fn src_dir(&self) -> &PathBuf {
         &self.src_dir
+    }
+
+    /// The ordered library roots. The primary source directory is always first.
+    pub fn src_dirs(&self) -> &Vec<PathBuf> {
+        &self.src_dirs
     }
 
     pub fn build_cache(&self) -> &BuildCache {
@@ -359,12 +388,19 @@ impl ProjectView {
     pub fn display_path(&self, descriptor: &ModuleDescriptor) -> String {
         let normalize = |path: &Path| path.to_string_lossy().replace('\\', "/");
         match self.path_from_descriptor(descriptor) {
-            Ok(full_path) => match full_path.strip_prefix(self.src_dir.as_ref()) {
-                Ok(relative_path) => normalize(relative_path),
-                Err(_) => normalize(&full_path),
+            Ok(full_path) => match self.strip_any_root(&full_path) {
+                Some(relative_path) => normalize(relative_path),
+                None => normalize(&full_path),
             },
             Err(_) => descriptor.to_string(),
         }
+    }
+
+    /// Strips the first library root that contains the path, if any.
+    fn strip_any_root<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        self.src_dirs
+            .iter()
+            .find_map(|root| path.strip_prefix(root).ok())
     }
 
     pub fn url_from_descriptor(&self, descriptor: &ModuleDescriptor) -> Option<Url> {
@@ -395,9 +431,9 @@ impl ProjectView {
     }
 
     pub fn descriptor_from_path(&self, path: &Path) -> Result<ModuleDescriptor, ImportError> {
-        let relative = match path.strip_prefix(self.src_dir.as_ref()) {
-            Ok(relative) => relative,
-            Err(_) => return Ok(ModuleDescriptor::File(path.to_path_buf())),
+        let relative = match self.strip_any_root(path) {
+            Some(relative) => relative,
+            None => return Ok(ModuleDescriptor::File(path.to_path_buf())),
         };
         let components: Vec<_> = relative
             .components()
@@ -452,39 +488,61 @@ impl ProjectView {
     }
 
     fn path_from_module_name(&self, module_name: &str) -> Result<PathBuf, ImportError> {
-        let mut path = self.src_dir.as_ref().clone();
         let parts: Vec<&str> = module_name.split('.').collect();
-
-        for (i, part) in parts.iter().enumerate() {
+        for part in &parts {
             check_valid_module_part(part, module_name)?;
+        }
 
-            if i + 1 == parts.len() {
-                let file_path = path.join(format!("{}.ac", part));
-                let interface_path = path.join(part).join(PACKAGE_INTERFACE_FILE);
+        // Try each library root in order; a module name must exist in exactly one root.
+        let mut hits: Vec<PathBuf> = Vec::new();
+        let mut primary_fallback: Option<PathBuf> = None;
+        for root in self.src_dirs.iter() {
+            let mut path = root.clone();
+            for (i, part) in parts.iter().enumerate() {
+                if i + 1 == parts.len() {
+                    let file_path = path.join(format!("{}.ac", part));
+                    let interface_path = path.join(part).join(PACKAGE_INTERFACE_FILE);
 
-                let file_exists = self.module_path_exists(&file_path);
-                let interface_exists = self.module_path_exists(&interface_path);
+                    let file_exists = self.module_path_exists(&file_path);
+                    let interface_exists = self.module_path_exists(&interface_path);
 
-                if interface_exists {
-                    if file_exists {
-                        return Err(ImportError::NotFound(format!(
-                            "ambiguous module '{}': both {} and package interface {} exist",
-                            module_name,
-                            file_path.display(),
-                            interface_path.display()
-                        )));
+                    if interface_exists {
+                        if file_exists {
+                            return Err(ImportError::NotFound(format!(
+                                "ambiguous module '{}': both {} and package interface {} exist",
+                                module_name,
+                                file_path.display(),
+                                interface_path.display()
+                            )));
+                        }
+                        hits.push(interface_path);
+                    } else if file_exists {
+                        hits.push(file_path);
+                    } else if primary_fallback.is_none() {
+                        primary_fallback = Some(file_path);
                     }
-                    return Ok(interface_path);
-                } else if file_exists {
-                    return Ok(file_path);
                 } else {
-                    return Ok(file_path);
+                    path.push(part.to_string());
                 }
-            } else {
-                path.push(part.to_string());
             }
         }
-        unreachable!("should have returned in the loop")
+
+        match hits.len() {
+            0 => Ok(primary_fallback.unwrap_or_else(|| {
+                let mut path = self.src_dirs[0].clone();
+                for part in &parts[..parts.len() - 1] {
+                    path.push(part);
+                }
+                path.join(format!("{}.ac", parts.last().expect("nonempty parts")))
+            })),
+            1 => Ok(hits.pop().expect("one hit")),
+            _ => Err(ImportError::NotFound(format!(
+                "module '{}' is defined in multiple library roots: {} and {}",
+                module_name,
+                hits[0].display(),
+                hits[1].display()
+            ))),
+        }
     }
 
     fn module_path_exists(&self, path: &Path) -> bool {
@@ -497,7 +555,7 @@ impl ProjectView {
 
     fn nearest_package_root_for_path(&self, path: &Path) -> Option<PathBuf> {
         let mut current = path.parent()?;
-        while current != self.src_dir.as_ref().as_path() {
+        while !self.src_dirs.iter().any(|root| current == root.as_path()) {
             if self.module_path_exists(&current.join(PACKAGE_INTERFACE_FILE)) {
                 return Some(current.to_path_buf());
             }
@@ -1097,6 +1155,172 @@ mod tests {
     }
 
     #[test]
+    fn lib_dirs_from_acorn_toml_create_multiple_roots() {
+        let temp_dir = tempfile::tempdir().expect("temp directory should be created");
+        let src_dir = temp_dir.path().join("src");
+        let benchmarks_dir = temp_dir.path().join("benchmarks");
+        let build_dir = temp_dir.path().join("build");
+        fs::create_dir(&src_dir).expect("src directory should be created");
+        fs::create_dir(&benchmarks_dir).expect("benchmarks directory should be created");
+        fs::create_dir(&build_dir).expect("build directory should be created");
+        fs::write(
+            temp_dir.path().join("acorn.toml"),
+            "lib_dirs = [\"src\", \"benchmarks\"]\n",
+        )
+        .expect("acorn.toml should be written");
+        fs::write(src_dir.join("alpha.ac"), "let alpha_fact: Bool = true\n").unwrap();
+        fs::write(
+            benchmarks_dir.join("beta.ac"),
+            "let beta_fact: Bool = true\n",
+        )
+        .unwrap();
+
+        let project = Project::new(src_dir.clone(), build_dir, ProjectConfig::default())
+            .expect("project should load with multiple lib roots");
+        assert_eq!(
+            project.src_dirs(),
+            &vec![src_dir.clone(), benchmarks_dir.clone()]
+        );
+
+        // Modules in each root resolve to that root's file.
+        assert_eq!(
+            project.path_from_module_name("alpha").unwrap(),
+            src_dir.join("alpha.ac")
+        );
+        assert_eq!(
+            project.path_from_module_name("beta").unwrap(),
+            benchmarks_dir.join("beta.ac")
+        );
+    }
+
+    #[test]
+    fn lib_dirs_defaults_to_single_src_root() {
+        let temp_dir = tempfile::tempdir().expect("temp directory should be created");
+        let src_dir = temp_dir.path().join("src");
+        let build_dir = temp_dir.path().join("build");
+        fs::create_dir(&src_dir).expect("src directory should be created");
+        fs::create_dir(&build_dir).expect("build directory should be created");
+
+        let project = Project::new(src_dir.clone(), build_dir, ProjectConfig::default())
+            .expect("project should load with the default single root");
+        assert_eq!(project.src_dirs(), &vec![src_dir.clone()]);
+    }
+
+    #[test]
+    fn extra_lib_roots_from_cli_are_appended() {
+        let temp_dir = tempfile::tempdir().expect("temp directory should be created");
+        let src_dir = temp_dir.path().join("src");
+        let build_dir = temp_dir.path().join("build");
+        fs::create_dir(&src_dir).expect("src directory should be created");
+        fs::create_dir(&build_dir).expect("build directory should be created");
+
+        // A bare module root (no acorn.toml) supplied via --lib.
+        let second = tempfile::tempdir().expect("temp directory should be created");
+        fs::write(
+            second.path().join("gamma.ac"),
+            "let gamma_fact: Bool = true\n",
+        )
+        .unwrap();
+
+        let project = Project::new_with_lib_roots(
+            src_dir.clone(),
+            build_dir,
+            &[second.path().to_path_buf()],
+            ProjectConfig::default(),
+        )
+        .expect("project should load with an extra lib root");
+        assert_eq!(
+            project.src_dirs(),
+            &vec![src_dir.clone(), second.path().to_path_buf()]
+        );
+        assert_eq!(
+            project.path_from_module_name("gamma").unwrap(),
+            second.path().join("gamma.ac")
+        );
+    }
+
+    #[test]
+    fn duplicate_module_across_roots_is_an_error() {
+        let temp_dir = tempfile::tempdir().expect("temp directory should be created");
+        let src_dir = temp_dir.path().join("src");
+        let benchmarks_dir = temp_dir.path().join("benchmarks");
+        let build_dir = temp_dir.path().join("build");
+        fs::create_dir(&src_dir).expect("src directory should be created");
+        fs::create_dir(&benchmarks_dir).expect("benchmarks directory should be created");
+        fs::create_dir(&build_dir).expect("build directory should be created");
+        fs::write(
+            temp_dir.path().join("acorn.toml"),
+            "lib_dirs = [\"src\", \"benchmarks\"]\n",
+        )
+        .expect("acorn.toml should be written");
+        fs::write(src_dir.join("dup.ac"), "let a: Bool = true\n").unwrap();
+        fs::write(benchmarks_dir.join("dup.ac"), "let b: Bool = true\n").unwrap();
+
+        let error = match Project::new(src_dir, build_dir, ProjectConfig::default()) {
+            Ok(_) => panic!("duplicate module across roots must be rejected"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("module 'dup' is defined in multiple library roots"),
+            "unexpected error message: {}",
+            message
+        );
+    }
+
+    #[test]
+    fn same_module_name_in_one_root_only_is_fine() {
+        // The same file layout in a single root must not trigger duplicate detection.
+        let temp_dir = tempfile::tempdir().expect("temp directory should be created");
+        let src_dir = temp_dir.path().join("src");
+        let build_dir = temp_dir.path().join("build");
+        fs::create_dir_all(src_dir.join("pkg")).expect("pkg directory should be created");
+        fs::create_dir(&build_dir).expect("build directory should be created");
+        fs::write(src_dir.join("pkg").join("interface.ac"), "").unwrap();
+        fs::write(src_dir.join("pkg").join("impl.ac"), "let x: Bool = true\n").unwrap();
+
+        let project = Project::new(src_dir.clone(), build_dir, ProjectConfig::default())
+            .expect("single root with a package should load fine");
+        assert_eq!(
+            project.path_from_module_name("pkg").unwrap(),
+            src_dir.join("pkg/interface.ac")
+        );
+        assert_eq!(
+            project.path_from_module_name("pkg.impl").unwrap(),
+            src_dir.join("pkg/impl.ac")
+        );
+    }
+
+    #[test]
+    fn surface_check_dirs_resolve_against_each_root() {
+        let temp_dir = tempfile::tempdir().expect("temp directory should be created");
+        let src_dir = temp_dir.path().join("src");
+        let build_dir = temp_dir.path().join("build");
+        fs::create_dir(&src_dir).expect("src directory should be created");
+        fs::create_dir(&build_dir).expect("build directory should be created");
+        fs::write(
+            temp_dir.path().join("acorn.toml"),
+            "surface_check_dirs = [\"pending\"]\n",
+        )
+        .expect("acorn.toml should be written");
+
+        // A second project root: its surface dirs resolve against its own project root.
+        let second = tempfile::tempdir().expect("temp directory should be created");
+        fs::create_dir(second.path().join("src")).expect("src directory should be created");
+        fs::write(second.path().join("acorn.toml"), "").expect("acorn.toml should be written");
+
+        let project = Project::new_with_lib_roots(
+            src_dir,
+            build_dir,
+            &[second.path().to_path_buf()],
+            ProjectConfig::default(),
+        )
+        .expect("project should load with an extra lib root");
+        assert!(project.is_surface_check_path(&temp_dir.path().join("pending/foo.ac")));
+        assert!(project.is_surface_check_path(&second.path().join("pending/foo.ac")));
+    }
+
+    #[test]
     fn older_acorn_toml_project_format_requires_update_version_before_cache_writes() {
         let temp_dir = tempfile::tempdir().expect("temp directory should be created");
         let src_dir = temp_dir.path().join("src");
@@ -1149,7 +1373,7 @@ mod tests {
 
         let mut project =
             Project::new(src_dir.clone(), build_dir.clone(), ProjectConfig::default()).unwrap();
-        project.update_build_cache(BuildCache::new(src_dir.clone(), build_dir), false);
+        project.update_build_cache(BuildCache::new(vec![src_dir.clone()], build_dir), false);
 
         let acorn_toml = fs::read_to_string(temp_dir.path().join("acorn.toml"))
             .expect("acorn.toml should be readable");
@@ -1490,10 +1714,66 @@ impl Project {
         }
     }
 
+    /// Loads `surface_check_dirs` from acorn.toml, resolving every entry against each
+    /// library root's project root (the directory containing that root's acorn.toml).
+    /// With no acorn.toml, defaults to `<root>/pending` per root.
     fn load_surface_check_dirs_from_acorn_toml(
-        src_dir: &Path,
+        src_dirs: &[PathBuf],
     ) -> Result<Vec<PathBuf>, ProjectError> {
-        let default_dirs = Self::default_surface_check_dirs(src_dir);
+        let mut dirs = Vec::new();
+        for src_dir in src_dirs {
+            let default_dirs = Self::default_surface_check_dirs(src_dir);
+            let Some(acorn_toml) = Self::acorn_toml_path_for_src_dir(src_dir) else {
+                dirs.extend(default_dirs);
+                continue;
+            };
+            if !acorn_toml.is_file() {
+                dirs.extend(default_dirs);
+                continue;
+            }
+
+            let text = std::fs::read_to_string(&acorn_toml)?;
+            let doc = text.parse::<DocumentMut>().map_err(|error| {
+                ProjectError::message(format!("Error parsing {}: {}", acorn_toml.display(), error))
+            })?;
+            let Some(value) = Self::surface_check_dirs_value(&doc) else {
+                dirs.extend(default_dirs);
+                continue;
+            };
+            let Some(array) = value.as_array() else {
+                return Err(ProjectError::message(format!(
+                    "{}: surface_check_dirs must be an array of strings",
+                    acorn_toml.display()
+                )));
+            };
+            let Some(root) = src_dir.parent() else {
+                continue;
+            };
+
+            for entry in array {
+                let Some(path) = entry.as_str() else {
+                    return Err(ProjectError::message(format!(
+                        "{}: surface_check_dirs entries must be strings",
+                        acorn_toml.display()
+                    )));
+                };
+                dirs.push(Self::resolve_surface_check_dir(root, path)?);
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        Ok(dirs)
+    }
+
+    fn lib_dirs_value<'a>(doc: &'a DocumentMut) -> Option<&'a toml_edit::Item> {
+        doc.get("lib_dirs")
+    }
+
+    /// Loads the `lib_dirs` key from the project's acorn.toml and resolves each entry
+    /// against the project root. Defaults to `["src"]` (a single root) when the key is
+    /// absent, preserving the classic single-root layout.
+    fn load_lib_dirs_from_acorn_toml(src_dir: &Path) -> Result<Vec<PathBuf>, ProjectError> {
+        let default_dirs = vec![src_dir.to_path_buf()];
         let Some(acorn_toml) = Self::acorn_toml_path_for_src_dir(src_dir) else {
             return Ok(default_dirs);
         };
@@ -1505,32 +1785,107 @@ impl Project {
         let doc = text.parse::<DocumentMut>().map_err(|error| {
             ProjectError::message(format!("Error parsing {}: {}", acorn_toml.display(), error))
         })?;
-        let Some(value) = Self::surface_check_dirs_value(&doc) else {
+        let Some(value) = Self::lib_dirs_value(&doc) else {
             return Ok(default_dirs);
         };
         let Some(array) = value.as_array() else {
             return Err(ProjectError::message(format!(
-                "{}: surface_check_dirs must be an array of strings",
+                "{}: lib_dirs must be an array of strings",
                 acorn_toml.display()
             )));
         };
         let Some(root) = src_dir.parent() else {
-            return Ok(Vec::new());
+            return Ok(default_dirs);
         };
 
         let mut dirs = Vec::new();
         for entry in array {
             let Some(path) = entry.as_str() else {
                 return Err(ProjectError::message(format!(
-                    "{}: surface_check_dirs entries must be strings",
+                    "{}: lib_dirs entries must be strings",
                     acorn_toml.display()
                 )));
             };
-            dirs.push(Self::resolve_surface_check_dir(root, path)?);
+            if path.is_empty() {
+                return Err(ProjectError::message("lib_dirs entries must not be empty"));
+            }
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                dirs.push(path);
+            } else {
+                dirs.push(root.join(path));
+            }
         }
-        dirs.sort();
-        dirs.dedup();
+        if dirs.is_empty() {
+            return Ok(default_dirs);
+        }
+        Self::dedup_keep_first(&mut dirs);
         Ok(dirs)
+    }
+
+    /// Resolves one extra `--lib` value to one or more library roots.
+    /// If the value is a project root (contains acorn.toml), its own `lib_dirs`
+    /// (defaulting to `<value>/src`) are used; otherwise the value itself is a
+    /// library root (a directory of modules).
+    fn resolve_extra_lib_root(entry: &Path) -> Result<Vec<PathBuf>, ProjectError> {
+        if entry.join("acorn.toml").is_file() {
+            Self::load_lib_dirs_from_acorn_toml(&entry.join("src"))
+        } else {
+            Ok(vec![entry.to_path_buf()])
+        }
+    }
+
+    /// Removes duplicate paths while preserving order (the first occurrence wins).
+    fn dedup_keep_first(dirs: &mut Vec<PathBuf>) {
+        let mut seen = HashSet::new();
+        dirs.retain(|dir| {
+            // Canonicalize so that equivalent spellings of the same directory
+            // (e.g. "src" vs "./src") are treated as one root.
+            let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            seen.insert(key)
+        });
+    }
+
+    /// Errors if a module name resolves to files in more than one library root.
+    fn validate_unique_modules_across_roots(src_dirs: &[PathBuf]) -> Result<(), ProjectError> {
+        // module name -> (root index, first path)
+        let mut seen: HashMap<String, (usize, PathBuf)> = HashMap::new();
+        for (root_index, root) in src_dirs.iter().enumerate() {
+            if !root.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                if path_has_certs_component(path) {
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("ac") {
+                    continue;
+                }
+                let Some(module_name) = module_name_for_source_path(root, path) else {
+                    continue;
+                };
+                match seen.get(&module_name) {
+                    Some((prev_root, prev_path)) if *prev_root != root_index => {
+                        return Err(ProjectError::message(format!(
+                            "module '{}' is defined in multiple library roots: {} and {}\n\
+                             A module name must exist in exactly one library root.",
+                            module_name,
+                            prev_path.display(),
+                            path.display()
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        seen.insert(module_name, (root_index, path.to_path_buf()));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn load_project_format_version_from_acorn_toml(
@@ -1586,15 +1941,42 @@ impl Project {
         std::fs::write(acorn_toml, doc.to_string())
     }
 
-    // Create a new project.
+    // Create a new project from a single source directory.
+    // Library roots come from the project's acorn.toml `lib_dirs` key (default `["src"]`).
     // Returns an error if the project format version is incompatible.
     pub fn new(
         src_dir: PathBuf,
         build_dir: PathBuf,
         config: ProjectConfig,
     ) -> Result<Project, ProjectError> {
+        Self::new_with_lib_roots(src_dir, build_dir, &[], config)
+    }
+
+    // Create a new project with additional library roots supplied by the CLI.
+    // `extra_lib_roots` are additional `--lib` values beyond the primary one: each is
+    // either a project root (its own `lib_dirs` are used) or a bare library root.
+    // Library roots are searched in order: the project's `lib_dirs` first, then the
+    // extra roots in command-line order.
+    pub fn new_with_lib_roots(
+        src_dir: PathBuf,
+        build_dir: PathBuf,
+        extra_lib_roots: &[PathBuf],
+        config: ProjectConfig,
+    ) -> Result<Project, ProjectError> {
+        let mut src_dirs = vec![src_dir.clone()];
         if config.use_filesystem {
-            Self::validate_package_layout(&src_dir)?;
+            // The project's own roots from acorn.toml lib_dirs (default ["src"]).
+            src_dirs = Self::load_lib_dirs_from_acorn_toml(&src_dir)?;
+            // Additional roots from the CLI.
+            for extra in extra_lib_roots {
+                src_dirs.extend(Self::resolve_extra_lib_root(extra)?);
+            }
+            Self::dedup_keep_first(&mut src_dirs);
+
+            for root in &src_dirs {
+                Self::validate_package_layout(root)?;
+            }
+            Self::validate_unique_modules_across_roots(&src_dirs)?;
         }
 
         let project_format_version = Self::load_project_format_version(&src_dir, &build_dir)?;
@@ -1621,16 +2003,16 @@ impl Project {
         // manifest entries from other modules during partial builds).
         let cache_load_start = std::time::Instant::now();
         let build_cache = if config.read_cache || config.write_cache {
-            BuildCache::load(src_dir.clone(), build_dir.clone())?
+            BuildCache::load(src_dirs.clone(), build_dir.clone())?
         } else {
-            BuildCache::new(src_dir.clone(), build_dir.clone())
+            BuildCache::new(src_dirs.clone(), build_dir.clone())
         };
         let cache_load_time = cache_load_start.elapsed();
-        let surface_check_dirs = Self::load_surface_check_dirs_from_acorn_toml(&src_dir)?;
+        let surface_check_dirs = Self::load_surface_check_dirs_from_acorn_toml(&src_dirs)?;
 
         Ok(Project {
             config,
-            src_dir,
+            src_dirs,
             open_files: HashMap::new(),
             modules: vec![],
             module_map: HashMap::new(),
@@ -1715,6 +2097,16 @@ impl Project {
     // Returns an error if we can't find an acorn library, or if the project format version is
     // incompatible.
     pub fn new_local(start_path: &Path, config: ProjectConfig) -> Result<Project, ProjectError> {
+        Self::new_local_with_lib_roots(start_path, &[], config)
+    }
+
+    // A Project based on the provided starting path, with additional library roots
+    // supplied by the CLI (see `new_with_lib_roots`).
+    pub fn new_local_with_lib_roots(
+        start_path: &Path,
+        extra_lib_roots: &[PathBuf],
+        config: ProjectConfig,
+    ) -> Result<Project, ProjectError> {
         let (src_dir, build_dir) =
             Project::find_local_acorn_library(start_path).ok_or_else(|| {
                 ProjectError::message(
@@ -1729,7 +2121,7 @@ impl Project {
                 "you should not use real acornlib during the unit tests",
             ));
         }
-        Project::new(src_dir, build_dir, config)
+        Project::new_with_lib_roots(src_dir, build_dir, extra_lib_roots, config)
     }
 
     // Create a Project where nothing can be imported.
@@ -1761,7 +2153,7 @@ impl Project {
     /// that weren't rebuilt. If false (full build), only newly built modules are in the manifest.
     pub fn update_build_cache(&mut self, mut new_cache: BuildCache, is_partial_build: bool) {
         if self.config.write_cache {
-            let _ = Self::write_project_format_version(&self.src_dir);
+            let _ = Self::write_project_format_version(&self.src_dirs[0]);
             // Save and merge: writes only new JSONL files, preserves manifest based on build type,
             // and merges old certificates back into memory
             let _ = new_cache.save_merging_old(self.build_cache.as_ref(), is_partial_build);
@@ -2027,7 +2419,7 @@ impl Project {
         result
     }
 
-    // Pre-registers all modules from the src directory with stable ModuleIds.
+    // Pre-registers all modules from the library roots with stable ModuleIds.
     // This ensures that every module always gets the same ModuleId regardless of
     // whether we're verifying one module or all modules.
     // Idempotent: does nothing if modules are already registered.
@@ -2036,19 +2428,18 @@ impl Project {
             return;
         }
 
-        // Collect all .ac file paths
+        // Collect all .ac file paths across all library roots
         let mut paths: Vec<PathBuf> = Vec::new();
-        for entry in WalkDir::new(&self.src_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if entry.file_type().is_file() {
-                let path = entry.path();
-                if path_has_certs_component(path) {
-                    continue;
-                }
-                if path.extension() == Some(std::ffi::OsStr::new("ac")) {
-                    paths.push(path.to_path_buf());
+        for root in &self.src_dirs {
+            for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+                if entry.file_type().is_file() {
+                    let path = entry.path();
+                    if path_has_certs_component(path) {
+                        continue;
+                    }
+                    if path.extension() == Some(std::ffi::OsStr::new("ac")) {
+                        paths.push(path.to_path_buf());
+                    }
                 }
             }
         }
@@ -2113,20 +2504,24 @@ impl Project {
         }
     }
 
+    /// The ordered library roots. The primary source directory is always first.
+    pub fn src_dirs(&self) -> &Vec<PathBuf> {
+        &self.src_dirs
+    }
+
     pub fn src_target_paths(&mut self) -> Vec<PathBuf> {
         self.register_all_modules();
         let mut paths: Vec<PathBuf> = Vec::new();
-        for entry in WalkDir::new(&self.src_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if entry.file_type().is_file() {
-                let path = entry.path();
-                if path_has_certs_component(path) {
-                    continue;
-                }
-                if path.extension() == Some(std::ffi::OsStr::new("ac")) {
-                    paths.push(path.to_path_buf());
+        for root in &self.src_dirs {
+            for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+                if entry.file_type().is_file() {
+                    let path = entry.path();
+                    if path_has_certs_component(path) {
+                        continue;
+                    }
+                    if path.extension() == Some(std::ffi::OsStr::new("ac")) {
+                        paths.push(path.to_path_buf());
+                    }
                 }
             }
         }
@@ -2247,35 +2642,36 @@ impl Project {
 
     fn validate_package_layout_with_open_file(&self, path: &Path) -> Result<(), ImportError> {
         let mut interface_paths = Vec::new();
-        if self.config.use_filesystem {
-            for entry in WalkDir::new(&self.src_dir)
-                .into_iter()
-                .filter_map(Result::ok)
-            {
-                let entry_path = entry.path();
-                if path_has_certs_component(entry_path) {
+        for root in &self.src_dirs {
+            if self.config.use_filesystem {
+                for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
+                    let entry_path = entry.path();
+                    if path_has_certs_component(entry_path) {
+                        continue;
+                    }
+                    if entry.file_type().is_file()
+                        && entry_path.file_name().and_then(|name| name.to_str())
+                            == Some(PACKAGE_INTERFACE_FILE)
+                    {
+                        interface_paths.push(entry_path.to_path_buf());
+                    }
+                }
+            }
+            for open_path in self.open_files.keys() {
+                if path_has_certs_component(open_path) {
                     continue;
                 }
-                if entry.file_type().is_file()
-                    && entry_path.file_name().and_then(|name| name.to_str())
-                        == Some(PACKAGE_INTERFACE_FILE)
+                if open_path.file_name().and_then(|name| name.to_str())
+                    == Some(PACKAGE_INTERFACE_FILE)
                 {
-                    interface_paths.push(entry_path.to_path_buf());
+                    interface_paths.push(open_path.clone());
                 }
             }
+            interface_paths.push(path.to_path_buf());
+            Self::validate_package_interface_paths(root, std::mem::take(&mut interface_paths))
+                .map_err(ImportError::NotFound)?;
         }
-        for open_path in self.open_files.keys() {
-            if path_has_certs_component(open_path) {
-                continue;
-            }
-            if open_path.file_name().and_then(|name| name.to_str()) == Some(PACKAGE_INTERFACE_FILE)
-            {
-                interface_paths.push(open_path.clone());
-            }
-        }
-        interface_paths.push(path.to_path_buf());
-        Self::validate_package_interface_paths(&self.src_dir, interface_paths)
-            .map_err(ImportError::NotFound)
+        Ok(())
     }
 
     // Reloads all current build targets. This is intentionally separate from
@@ -2772,8 +3168,8 @@ impl Project {
         // Get the path for the module
         let path = self.path_from_descriptor(descriptor).ok()?;
 
-        // Make it relative to the src dir
-        let relative_path = path.strip_prefix(&self.src_dir).ok()?;
+        // Make it relative to its library root
+        let relative_path = self.strip_any_root(&path)?;
 
         // Convert to string with forward slashes
         let path_str = relative_path.to_str()?;
@@ -3081,12 +3477,13 @@ impl Project {
 
     pub fn citation_statements(&self) -> Vec<LibraryCitation> {
         let mut citations = Vec::new();
-        let display_root = if self.src_dir.file_name().and_then(|name| name.to_str()) == Some("src")
-        {
-            self.src_dir.parent().unwrap_or(&self.src_dir)
-        } else {
-            &self.src_dir
-        };
+        let primary_src_dir = &self.src_dirs[0];
+        let display_root =
+            if primary_src_dir.file_name().and_then(|name| name.to_str()) == Some("src") {
+                primary_src_dir.parent().unwrap_or(primary_src_dir)
+            } else {
+                primary_src_dir
+            };
 
         for (index, module) in self.modules.iter().enumerate() {
             let LoadState::Ok(loaded) = &module.state else {
@@ -3152,9 +3549,9 @@ impl Project {
     // Returns the canonical descriptor for a path.
     // Returns a load error if this isn't a valid path for an acorn file.
     pub fn descriptor_from_path(&self, path: &Path) -> Result<ModuleDescriptor, ImportError> {
-        let relative = match path.strip_prefix(&self.src_dir) {
-            Ok(relative) => relative,
-            Err(_) => return Ok(ModuleDescriptor::File(path.to_path_buf())),
+        let relative = match self.strip_any_root(path) {
+            Some(relative) => relative,
+            None => return Ok(ModuleDescriptor::File(path.to_path_buf())),
         };
         let components: Vec<_> = relative
             .components()
@@ -3194,49 +3591,61 @@ impl Project {
     }
 
     pub fn path_from_module_name(&self, module_name: &str) -> Result<PathBuf, ImportError> {
-        let mut path = self.src_dir.clone();
         let parts: Vec<&str> = module_name.split('.').collect();
-
-        for (i, part) in parts.iter().enumerate() {
+        for part in &parts {
             check_valid_module_part(part, module_name)?;
+        }
 
-            if i + 1 == parts.len() {
-                let file_path = path.join(format!("{}.ac", part));
-                let interface_path = path.join(part).join(PACKAGE_INTERFACE_FILE);
+        // Try each library root in order; a module name must exist in exactly one root.
+        let mut hits: Vec<PathBuf> = Vec::new();
+        let mut primary_fallback: Option<PathBuf> = None;
+        for root in &self.src_dirs {
+            let mut path = root.clone();
+            for (i, part) in parts.iter().enumerate() {
+                if i + 1 == parts.len() {
+                    let file_path = path.join(format!("{}.ac", part));
+                    let interface_path = path.join(part).join(PACKAGE_INTERFACE_FILE);
 
-                let file_exists = if self.config.use_filesystem {
-                    file_path.exists()
-                } else {
-                    self.open_files.contains_key(&file_path)
-                };
+                    let file_exists = self.module_path_exists(&file_path);
+                    let interface_exists = self.module_path_exists(&interface_path);
 
-                let interface_exists = if self.config.use_filesystem {
-                    interface_path.exists()
-                } else {
-                    self.open_files.contains_key(&interface_path)
-                };
-
-                if interface_exists {
-                    if file_exists {
-                        return Err(ImportError::NotFound(format!(
-                            "ambiguous module '{}': both {} and package interface {} exist",
-                            module_name,
-                            file_path.display(),
-                            interface_path.display()
-                        )));
+                    if interface_exists {
+                        if file_exists {
+                            return Err(ImportError::NotFound(format!(
+                                "ambiguous module '{}': both {} and package interface {} exist",
+                                module_name,
+                                file_path.display(),
+                                interface_path.display()
+                            )));
+                        }
+                        hits.push(interface_path);
+                    } else if file_exists {
+                        hits.push(file_path);
+                    } else if primary_fallback.is_none() {
+                        primary_fallback = Some(file_path);
                     }
-                    return Ok(interface_path);
-                } else if file_exists {
-                    return Ok(file_path);
                 } else {
-                    // Default to the file path for the error message
-                    return Ok(file_path);
+                    path.push(part.to_string());
                 }
-            } else {
-                path.push(part.to_string());
             }
         }
-        unreachable!("should have returned in the loop")
+
+        match hits.len() {
+            0 => Ok(primary_fallback.unwrap_or_else(|| {
+                let mut path = self.src_dirs[0].clone();
+                for part in &parts[..parts.len() - 1] {
+                    path.push(part);
+                }
+                path.join(format!("{}.ac", parts.last().expect("nonempty parts")))
+            })),
+            1 => Ok(hits.pop().expect("one hit")),
+            _ => Err(ImportError::NotFound(format!(
+                "module '{}' is defined in multiple library roots: {} and {}",
+                module_name,
+                hits[0].display(),
+                hits[1].display()
+            ))),
+        }
     }
 
     // Returns true if this path should be considered present for module resolution.
@@ -3249,9 +3658,16 @@ impl Project {
         }
     }
 
+    /// Strips the first library root that contains the path, if any.
+    fn strip_any_root<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        self.src_dirs
+            .iter()
+            .find_map(|root| path.strip_prefix(root).ok())
+    }
+
     fn nearest_package_root_for_path(&self, path: &Path) -> Option<PathBuf> {
         let mut current = path.parent()?;
-        while current != self.src_dir.as_path() {
+        while !self.src_dirs.iter().any(|root| current == root.as_path()) {
             if self.module_path_exists(&current.join(PACKAGE_INTERFACE_FILE)) {
                 return Some(current.to_path_buf());
             }
@@ -3631,20 +4047,14 @@ impl Project {
     }
 
     /// Get a display-friendly path string for a module descriptor.
-    /// Returns the path relative to the src dir, suitable for error messages.
+    /// Returns the path relative to its library root, suitable for error messages.
     pub fn display_path(&self, descriptor: &ModuleDescriptor) -> String {
         let normalize = |path: &Path| path.to_string_lossy().replace('\\', "/");
         match self.path_from_descriptor(descriptor) {
-            Ok(full_path) => {
-                // Try to make it relative to the src dir
-                match full_path.strip_prefix(&self.src_dir) {
-                    Ok(relative_path) => normalize(relative_path),
-                    Err(_) => {
-                        // If it's not under src dir, just use the full path
-                        normalize(&full_path)
-                    }
-                }
-            }
+            Ok(full_path) => match self.strip_any_root(&full_path) {
+                Some(relative_path) => normalize(relative_path),
+                None => normalize(&full_path),
+            },
             Err(_) => {
                 // Fall back to the descriptor's Display implementation
                 descriptor.to_string()
