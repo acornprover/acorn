@@ -1331,7 +1331,7 @@ impl<'a> Builder<'a> {
     pub fn begin_module_work_build(&mut self, target_count: usize) {
         self.prepare_eval_mode();
         self.build_cache = Some(BuildCache::new(
-            self.project().src_dir().clone(),
+            self.project().src_dirs().clone(),
             self.project().build_dir().clone(),
         ));
         self.log_global(format_verification_start_count_message(
@@ -3087,7 +3087,7 @@ impl<'a> Builder<'a> {
         config: &ModuleWorkerConfig,
     ) -> ModuleBuildResult {
         let mut events = Vec::new();
-        let src_dir = project.src_dir().clone();
+        let src_dirs = project.src_dirs().clone();
         let build_dir = project.build_dir().clone();
         let mut builder =
             Builder::new_with_view(project, cancellation_token, |event| events.push(event));
@@ -3095,7 +3095,7 @@ impl<'a> Builder<'a> {
         builder.metrics.modules_total = 1;
         let goal_count = lowered.goal_count() as i32;
         builder.metrics.goals_total = goal_count;
-        builder.build_cache = Some(BuildCache::new(src_dir, build_dir));
+        builder.build_cache = Some(BuildCache::new(src_dirs, build_dir));
         builder.prepare_eval_mode();
 
         let skip_metrics_before = builder.metrics.clone();
@@ -3543,7 +3543,7 @@ impl<'a> Builder<'a> {
 
         // Initialize the build cache
         self.build_cache = Some(BuildCache::new(
-            self.project().src_dir().clone(),
+            self.project().src_dirs().clone(),
             self.project().build_dir().clone(),
         ));
 

@@ -155,6 +155,7 @@ fn resolve_print_proof_line_selection(
     target: Option<&str>,
     line_selection: Option<LineSelection>,
     print_proof: bool,
+    extra_lib_roots: &[PathBuf],
 ) -> Result<Option<LineSelection>, String> {
     if !print_proof || line_selection.is_some() {
         return Ok(line_selection);
@@ -175,7 +176,8 @@ fn resolve_print_proof_line_selection(
         write_cache: false,
         update_version: false,
     };
-    let mut project = Project::new_local(start_path, config).map_err(|e| e.cli_message())?;
+    let mut project = Project::new_local_with_lib_roots(start_path, extra_lib_roots, config)
+        .map_err(|e| e.cli_message())?;
 
     let descriptor = if target.ends_with(".ac") {
         let path = resolve_target_path(start_path, target);
@@ -373,14 +375,16 @@ static GLOBAL: MiMalloc = MiMalloc;
     version = env!("CARGO_PKG_VERSION")
 )]
 struct Args {
-    /// Set the directory to look for acornlib
+    /// Set the directory to look for acornlib. Repeatable: each additional --lib
+    /// adds another library root (a directory of modules, or a project root whose
+    /// own lib_dirs are used). Roots are searched in order, first hit wins.
     #[clap(
         long,
         global = true,
-        help = "Set the directory to look for acornlib.",
+        help = "Set the directory to look for acornlib. Repeatable: each additional --lib adds another library root (a directory of modules, or a project root whose lib_dirs are used). Roots are searched in order; the first --lib also sets the starting directory for locating the main project.",
         value_name = "DIR"
     )]
-    lib: Option<String>,
+    lib: Vec<PathBuf>,
 
     /// Allow acorn to update an older acornlib project format when writing the cache
     #[clap(
@@ -884,8 +888,8 @@ async fn main() {
 
     let args = Args::parse();
 
-    let current_dir = if let Some(lib_dir) = &args.lib {
-        std::path::PathBuf::from(lib_dir)
+    let current_dir = if let Some(lib_dir) = args.lib.first() {
+        lib_dir.clone()
     } else {
         match std::env::current_dir() {
             Ok(dir) => dir,
@@ -895,6 +899,9 @@ async fn main() {
             }
         }
     };
+
+    // Additional --lib values beyond the first become extra library roots.
+    let extra_lib_roots: Vec<PathBuf> = args.lib.iter().skip(1).cloned().collect();
 
     let update_version = args.update_version;
 
@@ -911,8 +918,9 @@ async fn main() {
         }
 
         Some(Command::Docs { dir }) => {
-            let mut project = Project::new_local(
+            let mut project = Project::new_local_with_lib_roots(
                 &current_dir,
+                &extra_lib_roots,
                 ProjectConfig {
                     usage_mode: UsageMode::Ide,
                     write_cache: false,
@@ -981,6 +989,7 @@ async fn main() {
                 target.as_deref(),
                 line_sel,
                 print_proof,
+                &extra_lib_roots,
             ) {
                 Ok(selection) => selection,
                 Err(e) => {
@@ -1029,7 +1038,12 @@ async fn main() {
                 update_version,
             };
 
-            let mut verifier = match Verifier::new(current_dir, config, target) {
+            let mut verifier = match Verifier::new_with_lib_roots(
+                current_dir,
+                config,
+                target,
+                extra_lib_roots.clone(),
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     println!("{}", e.cli_message());
@@ -1157,7 +1171,12 @@ async fn main() {
                 update_version: false,
             };
 
-            let mut verifier = match Verifier::new_for_check(current_dir, config, target) {
+            let mut verifier = match Verifier::new_for_check_with_lib_roots(
+                current_dir,
+                config,
+                target,
+                extra_lib_roots.clone(),
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     println!("{}", e.cli_message());
@@ -1293,7 +1312,12 @@ async fn main() {
                 update_version: false,
             };
 
-            let mut verifier = match Verifier::new(current_dir, config, target) {
+            let mut verifier = match Verifier::new_with_lib_roots(
+                current_dir,
+                config,
+                target,
+                extra_lib_roots.clone(),
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     println!("{}", e.cli_message());
@@ -1408,7 +1432,12 @@ async fn main() {
                 update_version,
             };
 
-            let mut verifier = match Verifier::new(current_dir, config, target) {
+            let mut verifier = match Verifier::new_with_lib_roots(
+                current_dir,
+                config,
+                target,
+                extra_lib_roots.clone(),
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     println!("{}", e.cli_message());
@@ -1482,8 +1511,9 @@ async fn main() {
                 }
             };
 
-            let mut project = Project::new_local(
+            let mut project = Project::new_local_with_lib_roots(
                 &current_dir,
+                &extra_lib_roots,
                 ProjectConfig {
                     usage_mode: UsageMode::Ide,
                     write_cache: false,
@@ -1617,8 +1647,9 @@ async fn main() {
         }
 
         Some(Command::Citations) => {
-            let mut project = Project::new_local(
+            let mut project = Project::new_local_with_lib_roots(
                 &current_dir,
+                &extra_lib_roots,
                 ProjectConfig {
                     usage_mode: UsageMode::Ide,
                     use_filesystem: true,
@@ -1674,9 +1705,10 @@ async fn main() {
                     std::process::exit(1);
                 });
 
-            let project = Project::new(
+            let project = Project::new_with_lib_roots(
                 src_dir.clone(),
                 build_dir,
+                &extra_lib_roots,
                 ProjectConfig {
                     write_cache: false,
                     ..ProjectConfig::default()
@@ -1685,23 +1717,25 @@ async fn main() {
             .unwrap_or_else(exit_project_load_error);
 
             let mut module_names = Vec::new();
-            for entry in WalkDir::new(&src_dir).into_iter().filter_map(|e| e.ok()) {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
+            for root in project.src_dirs() {
+                for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
 
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("ac") {
-                    continue;
-                }
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("ac") {
+                        continue;
+                    }
 
-                let descriptor = project.descriptor_from_path(path).unwrap_or_else(|e| {
-                    println!("Error reading module '{}': {}", path.display(), e);
-                    std::process::exit(1);
-                });
+                    let descriptor = project.descriptor_from_path(path).unwrap_or_else(|e| {
+                        println!("Error reading module '{}': {}", path.display(), e);
+                        std::process::exit(1);
+                    });
 
-                if let ModuleDescriptor::Name(parts) = descriptor {
-                    module_names.push(parts.join("."));
+                    if let ModuleDescriptor::Name(parts) = descriptor {
+                        module_names.push(parts.join("."));
+                    }
                 }
             }
 
@@ -1714,8 +1748,9 @@ async fn main() {
         }
 
         Some(Command::Lint { target }) => {
-            let mut project = Project::new_local(
+            let mut project = Project::new_local_with_lib_roots(
                 &current_dir,
+                &extra_lib_roots,
                 ProjectConfig {
                     usage_mode: UsageMode::Ide,
                     use_filesystem: true,
@@ -1788,8 +1823,9 @@ async fn main() {
             elaborated,
             full,
         }) => {
-            let mut project = Project::new_local(
+            let mut project = Project::new_local_with_lib_roots(
                 &current_dir,
+                &extra_lib_roots,
                 ProjectConfig {
                     usage_mode: UsageMode::Ide,
                     use_filesystem: true,
@@ -1839,7 +1875,12 @@ async fn main() {
                 update_version,
                 ..ProjectConfig::default()
             };
-            let mut verifier = match Verifier::new(current_dir, config, None) {
+            let mut verifier = match Verifier::new_with_lib_roots(
+                current_dir,
+                config,
+                None,
+                extra_lib_roots.clone(),
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     println!("{}", e.cli_message());
@@ -1927,7 +1968,7 @@ mod tests {
             .unwrap();
 
         let selection =
-            resolve_print_proof_line_selection(temp.path(), Some("one"), None, true).unwrap();
+            resolve_print_proof_line_selection(temp.path(), Some("one"), None, true, &[]).unwrap();
 
         assert!(matches!(selection, Some(LineSelection::Single(1))));
     }
@@ -1939,8 +1980,8 @@ mod tests {
             .write_str("theorem first { true }\ntheorem second { true }\n")
             .unwrap();
 
-        let error =
-            resolve_print_proof_line_selection(temp.path(), Some("two"), None, true).unwrap_err();
+        let error = resolve_print_proof_line_selection(temp.path(), Some("two"), None, true, &[])
+            .unwrap_err();
 
         assert!(error.contains("has 2 goals"));
     }

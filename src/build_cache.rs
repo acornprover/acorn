@@ -22,8 +22,8 @@ pub struct BuildCache {
     // The last checked package manifests, keyed by package root.
     manifests: HashMap<PathBuf, PackageManifest>,
 
-    // The source directory for named Acorn modules.
-    src_dir: PathBuf,
+    // The library roots (source directories) for named Acorn modules, in resolution order.
+    src_dirs: Vec<PathBuf>,
 }
 
 fn normalize_relative_path(path: &Path) -> Option<String> {
@@ -41,22 +41,25 @@ fn path_has_certs_component(path: &Path) -> bool {
 }
 
 impl BuildCache {
-    pub fn new(src_dir: PathBuf, _build_dir: PathBuf) -> Self {
+    pub fn new(src_dirs: Vec<PathBuf>, _build_dir: PathBuf) -> Self {
         BuildCache {
             cache: HashMap::new(),
             manifests: HashMap::new(),
-            src_dir,
+            src_dirs,
         }
     }
 
     /// Load a build cache from package-local certificate and manifest files.
     /// Project checks the project format version before loading the cache.
-    pub fn load(src_dir: PathBuf, _build_dir: PathBuf) -> Result<Self, ManifestError> {
+    pub fn load(src_dirs: Vec<PathBuf>, _build_dir: PathBuf) -> Result<Self, ManifestError> {
         let mut cache = HashMap::new();
         let mut manifests = HashMap::new();
 
-        if src_dir.exists() {
-            for entry in WalkDir::new(&src_dir).into_iter().filter_map(Result::ok) {
+        for src_dir in &src_dirs {
+            if !src_dir.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(src_dir).into_iter().filter_map(Result::ok) {
                 if !entry.file_type().is_file() {
                     continue;
                 }
@@ -87,7 +90,8 @@ impl BuildCache {
                     if !source_path.is_file() {
                         continue;
                     }
-                    let Some(descriptor) = Self::descriptor_for_source_path(&src_dir, &source_path)
+                    let Some(descriptor) =
+                        Self::descriptor_for_source_path(&src_dirs, &source_path)
                     else {
                         continue;
                     };
@@ -101,7 +105,7 @@ impl BuildCache {
         Ok(BuildCache {
             cache,
             manifests,
-            src_dir,
+            src_dirs,
         })
     }
 
@@ -125,10 +129,16 @@ impl BuildCache {
         package_root.join(CERTS_DIR).join("manifest.json")
     }
 
-    fn descriptor_for_source_path(src_dir: &Path, source_path: &Path) -> Option<ModuleDescriptor> {
+    fn descriptor_for_source_path(
+        src_dirs: &[PathBuf],
+        source_path: &Path,
+    ) -> Option<ModuleDescriptor> {
         if path_has_certs_component(source_path) {
             return None;
         }
+        let src_dir = src_dirs
+            .iter()
+            .find(|root| source_path.strip_prefix(root).is_ok())?;
         let relative = source_path.strip_prefix(src_dir).ok()?;
         if source_path.extension().and_then(|ext| ext.to_str()) != Some("ac") {
             return None;
@@ -157,26 +167,32 @@ impl BuildCache {
             return None;
         }
 
-        let mut directory = self.src_dir.clone();
-        for part in &parts[..parts.len() - 1] {
-            directory.push(part);
-        }
-        let last = parts.last()?;
-        let file_path = directory.join(format!("{}.ac", last));
-        let interface_path = directory.join(last).join(PACKAGE_INTERFACE_FILE);
+        // Try each library root in order; the first hit wins. If no root contains the
+        // module, fall back to the primary root's would-be path (for error reporting).
+        let mut primary_fallback = None;
+        for (index, src_dir) in self.src_dirs.iter().enumerate() {
+            let mut directory = src_dir.clone();
+            for part in &parts[..parts.len() - 1] {
+                directory.push(part);
+            }
+            let last = parts.last()?;
+            let file_path = directory.join(format!("{}.ac", last));
+            let interface_path = directory.join(last).join(PACKAGE_INTERFACE_FILE);
 
-        if interface_path.is_file() {
-            Some(interface_path)
-        } else if file_path.is_file() {
-            Some(file_path)
-        } else {
-            Some(file_path)
+            if interface_path.is_file() {
+                return Some(interface_path);
+            } else if file_path.is_file() {
+                return Some(file_path);
+            } else if index == 0 {
+                primary_fallback = Some(file_path);
+            }
         }
+        primary_fallback
     }
 
     fn explicit_package_root_for_source_path(&self, source_path: &Path) -> Option<PathBuf> {
         let mut current = source_path.parent()?;
-        while current != self.src_dir.as_path() {
+        while !self.src_dirs.iter().any(|root| current == root.as_path()) {
             if current.join(PACKAGE_INTERFACE_FILE).is_file() {
                 return Some(current.to_path_buf());
             }
@@ -186,12 +202,22 @@ impl BuildCache {
     }
 
     fn package_root_for_source_path(&self, source_path: &Path) -> Option<PathBuf> {
-        if source_path.strip_prefix(&self.src_dir).is_err() {
+        if !self
+            .src_dirs
+            .iter()
+            .any(|root| source_path.strip_prefix(root).is_ok())
+        {
             return None;
         }
         Some(
             self.explicit_package_root_for_source_path(source_path)
-                .unwrap_or_else(|| self.src_dir.clone()),
+                .unwrap_or_else(|| {
+                    self.src_dirs
+                        .iter()
+                        .find(|root| source_path.strip_prefix(root).is_ok())
+                        .cloned()
+                        .unwrap_or_else(|| self.src_dirs[0].clone())
+                }),
         )
     }
 
@@ -216,7 +242,11 @@ impl BuildCache {
     }
 
     fn package_name_for_root(&self, package_root: &Path) -> Option<String> {
-        let relative = package_root.strip_prefix(&self.src_dir).ok()?;
+        let src_dir = self
+            .src_dirs
+            .iter()
+            .find(|root| package_root.strip_prefix(root).is_ok())?;
+        let relative = package_root.strip_prefix(src_dir).ok()?;
         if relative.as_os_str().is_empty() {
             return None;
         }
@@ -232,7 +262,7 @@ impl BuildCache {
     fn dependency_key_for_descriptor(&self, descriptor: &ModuleDescriptor) -> Option<String> {
         let source_path = self.source_path_for_descriptor(descriptor)?;
         let package_root = self.package_root_for_source_path(&source_path)?;
-        if package_root == self.src_dir {
+        if self.src_dirs.contains(&package_root) {
             Some(descriptor.to_string())
         } else {
             self.package_name_for_root(&package_root)
@@ -509,7 +539,7 @@ mod tests {
         std::fs::write(src.join("pkg").join("interface.ac"), "").unwrap();
         std::fs::write(src.join("pkg").join("sub").join("foo.ac"), "").unwrap();
 
-        let cache = BuildCache::new(src.clone(), temp.path().join("build"));
+        let cache = BuildCache::new(vec![src.clone()], temp.path().join("build"));
         let descriptor = ModuleDescriptor::name("pkg.sub.foo");
         let source_path = cache.source_path_for_descriptor(&descriptor).unwrap();
         assert_eq!(source_path, src.join("pkg").join("sub").join("foo.ac"));
@@ -539,13 +569,72 @@ mod tests {
         std::fs::create_dir_all(src.join("int")).unwrap();
         std::fs::write(src.join("int").join("gcd.ac"), "").unwrap();
 
-        let cache = BuildCache::new(src.clone(), temp.path().join("build"));
+        let cache = BuildCache::new(vec![src.clone()], temp.path().join("build"));
         let descriptor = ModuleDescriptor::name("int.gcd");
         assert_eq!(
             cache
                 .package_root_for_descriptor(&descriptor)
                 .expect("package root should exist"),
             src
+        );
+    }
+
+    #[test]
+    fn source_paths_resolve_across_multiple_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let benchmarks = temp.path().join("benchmarks");
+        std::fs::create_dir_all(src.join("pkg")).unwrap();
+        std::fs::create_dir_all(benchmarks.join("other")).unwrap();
+        std::fs::write(src.join("pkg").join("interface.ac"), "").unwrap();
+        std::fs::write(src.join("pkg").join("impl.ac"), "").unwrap();
+        std::fs::write(benchmarks.join("other").join("interface.ac"), "").unwrap();
+        std::fs::write(benchmarks.join("other").join("impl.ac"), "").unwrap();
+        std::fs::write(src.join("top.ac"), "").unwrap();
+
+        let cache = BuildCache::new(
+            vec![src.clone(), benchmarks.clone()],
+            temp.path().join("build"),
+        );
+
+        // Modules in the first root resolve there.
+        assert_eq!(
+            cache
+                .source_path_for_descriptor(&ModuleDescriptor::name("pkg.impl"))
+                .unwrap(),
+            src.join("pkg").join("impl.ac")
+        );
+        assert_eq!(
+            cache
+                .source_path_for_descriptor(&ModuleDescriptor::name("pkg"))
+                .unwrap(),
+            src.join("pkg").join("interface.ac")
+        );
+        // Modules in the second root resolve there, not to a would-be first-root path.
+        assert_eq!(
+            cache
+                .source_path_for_descriptor(&ModuleDescriptor::name("other.impl"))
+                .unwrap(),
+            benchmarks.join("other").join("impl.ac")
+        );
+        assert_eq!(
+            cache
+                .cert_path_for_descriptor(&ModuleDescriptor::name("other.impl"))
+                .unwrap(),
+            benchmarks.join("other").join(CERTS_DIR).join("impl.jsonl")
+        );
+        assert_eq!(
+            cache
+                .package_root_for_descriptor(&ModuleDescriptor::name("other.impl"))
+                .expect("package root should exist"),
+            benchmarks.join("other")
+        );
+        // A module that exists only in the second root must not be attributed to the first.
+        assert_eq!(
+            cache
+                .source_path_for_descriptor(&ModuleDescriptor::name("other"))
+                .unwrap(),
+            benchmarks.join("other").join("interface.ac")
         );
     }
 }
