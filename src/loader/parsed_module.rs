@@ -6,7 +6,7 @@ use crate::syntax::expression::{Declaration, Expression, LocalBlockItem, TypePar
 use crate::syntax::statement::{Body, ImportStatement, Statement, StatementInfo};
 use crate::syntax::token::{Token, TokenIter, TokenType};
 
-pub const MAX_EXPORTED_DECLARATIONS_PER_MODULE: usize = 500;
+pub const MAX_EXPORTED_DECLARATIONS_PER_MODULE: usize = 5000;
 
 /// The source-level output of the first loading stage.
 ///
@@ -732,7 +732,7 @@ mod tests {
         };
         assert!(error
             .to_string()
-            .contains("module has more than 500 exported declarations"));
+            .contains("module has more than 5000 exported declarations"));
     }
 
     #[test]
