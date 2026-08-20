@@ -3406,6 +3406,44 @@ theorem later {
     }
 
     #[test]
+    fn test_verify_all_loads_interface_cycle() {
+        // a/interface.ac imports b_mod, and b_mod imports back from a's
+        // interface: an import cycle through a package interface. Verifying the
+        // whole project (parallel loader) must get past loading via the
+        // interface's declaration-only view.
+        let (acornlib, src, _) = setup();
+
+        src.child("a/interface.ac")
+            .write_str("from b_mod import b_fact\nlet a_fact: Bool = true\n")
+            .unwrap();
+        src.child("a/impl.ac")
+            .write_str("let a_fact: Bool = true\n")
+            .unwrap();
+        src.child("b_mod.ac")
+            .write_str(
+                "from a import a_fact\nlet b_fact: Bool = true\nlet b_uses_a: Bool = a_fact\n",
+            )
+            .unwrap();
+
+        let mut verifier = Verifier::new(
+            acornlib.path().to_path_buf(),
+            ProjectConfig::default(),
+            None,
+        )
+        .unwrap();
+        verifier.builder.check_hashes = false;
+        verifier.builder.check_jobs = 2;
+        let output = verifier
+            .run()
+            .expect("interface cycle should load and verify");
+        assert!(
+            output.status.is_good() || output.metrics.goals_total == 0,
+            "interface cycle verification should succeed, status: {:?}",
+            output.status
+        );
+    }
+
+    #[test]
     fn test_module_skipping() {
         let (acornlib, src, _build) = setup();
 

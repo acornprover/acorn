@@ -390,6 +390,285 @@ fn module_name_from_expression(expression: &Expression) -> Option<String> {
     }
 }
 
+// Identifier collection for cycle-breaking declaration views.
+//
+// When a package interface breaks an import cycle, its declaration-only view is
+// built while cycle members are still loading. Imports of unresolved cycle
+// members are deferred, and declarations that reference the deferred import
+// names cannot be elaborated yet, so they are skipped. These walkers collect
+// every identifier a statement references so the view builder can decide which
+// declarations to skip. Only references are collected (declared names and
+// import statements are excluded).
+
+fn collect_identifier_from_token(token: &Token, output: &mut HashSet<String>) {
+    if token.token_type == TokenType::Identifier {
+        output.insert(token.text().to_string());
+    }
+}
+
+fn collect_identifiers_from_declaration(declaration: &Declaration, output: &mut HashSet<String>) {
+    if let Declaration::Typed(_, type_expr) = declaration {
+        collect_identifiers_from_expression(type_expr, output);
+    }
+}
+
+fn collect_identifiers_from_type_param(type_param: &TypeParamExpr, output: &mut HashSet<String>) {
+    if let Some(type_expr) = &type_param.type_expr {
+        collect_identifiers_from_expression(type_expr, output);
+    }
+    if let Some(typeclass) = &type_param.typeclass {
+        collect_identifiers_from_expression(typeclass, output);
+    }
+}
+
+fn collect_identifiers_from_expression(expression: &Expression, output: &mut HashSet<String>) {
+    match expression {
+        Expression::Singleton(token) => collect_identifier_from_token(token, output),
+        Expression::Unary(_, subexpression) => {
+            collect_identifiers_from_expression(subexpression, output);
+        }
+        Expression::Binary(left, _, right) => {
+            collect_identifiers_from_expression(left, output);
+            collect_identifiers_from_expression(right, output);
+        }
+        Expression::Concatenation(left, right) => {
+            collect_identifiers_from_expression(left, output);
+            collect_identifiers_from_expression(right, output);
+        }
+        Expression::Grouping(_, inner, _) => {
+            collect_identifiers_from_expression(inner, output);
+        }
+        Expression::Binder(_, declarations, body, _) => {
+            for declaration in declarations {
+                collect_identifiers_from_declaration(declaration, output);
+            }
+            collect_identifiers_from_expression(body, output);
+        }
+        Expression::GenericBinder(_, type_params, declarations, body, _) => {
+            for type_param in type_params {
+                collect_identifiers_from_type_param(type_param, output);
+            }
+            for declaration in declarations {
+                collect_identifiers_from_declaration(declaration, output);
+            }
+            collect_identifiers_from_expression(body, output);
+        }
+        Expression::IfThenElse(_, cond, if_block, else_block, _) => {
+            collect_identifiers_from_expression(cond, output);
+            collect_identifiers_from_expression(if_block, output);
+            if let Some(else_block) = else_block {
+                collect_identifiers_from_expression(else_block, output);
+            }
+        }
+        Expression::Match(_, scrutinee, cases, _) => {
+            collect_identifiers_from_expression(scrutinee, output);
+            for (pattern, result) in cases {
+                collect_identifiers_from_expression(pattern, output);
+                collect_identifiers_from_expression(result, output);
+            }
+        }
+        Expression::Block(local_lets, body, _) => {
+            for local_item in local_lets {
+                match local_item {
+                    LocalBlockItem::Let(local_let) => {
+                        if let Some(type_expr) = &local_let.type_expr {
+                            collect_identifiers_from_expression(type_expr, output);
+                        }
+                        collect_identifiers_from_expression(&local_let.value, output);
+                        if let Some(body) = &local_let.body {
+                            collect_identifiers_from_body(body, output);
+                        }
+                    }
+                    LocalBlockItem::Satisfy(local_satisfy) => {
+                        collect_identifiers_from_expression(&local_satisfy.type_expr, output);
+                        collect_identifiers_from_expression(&local_satisfy.condition, output);
+                        if let Some(body) = &local_satisfy.body {
+                            collect_identifiers_from_body(body, output);
+                        }
+                    }
+                    LocalBlockItem::Destructuring(local_destructuring) => {
+                        collect_identifiers_from_expression(&local_destructuring.function, output);
+                        collect_identifiers_from_expression(&local_destructuring.value, output);
+                        if let Some(body) = &local_destructuring.body {
+                            collect_identifiers_from_body(body, output);
+                        }
+                    }
+                }
+            }
+            collect_identifiers_from_expression(body, output);
+        }
+    }
+}
+
+fn collect_identifiers_from_body(body: &Body, output: &mut HashSet<String>) {
+    for statement in &body.statements {
+        collect_identifiers_from_statement_inner(statement, output);
+    }
+}
+
+fn collect_identifiers_from_statement_inner(statement: &Statement, output: &mut HashSet<String>) {
+    match &statement.statement {
+        StatementInfo::Import(_) => {} // imports are resolved separately
+        StatementInfo::Let(ls) => {
+            for type_param in &ls.type_params {
+                collect_identifiers_from_type_param(type_param, output);
+            }
+            if let Some(type_expr) = &ls.type_expr {
+                collect_identifiers_from_expression(type_expr, output);
+            }
+            collect_identifiers_from_expression(&ls.value, output);
+        }
+        StatementInfo::Define(ds) => {
+            for type_param in &ds.type_params {
+                collect_identifiers_from_type_param(type_param, output);
+            }
+            for declaration in &ds.args {
+                collect_identifiers_from_declaration(declaration, output);
+            }
+            collect_identifiers_from_expression(&ds.return_type, output);
+            collect_identifiers_from_expression(&ds.return_value, output);
+        }
+        StatementInfo::Theorem(ts) => {
+            for type_param in &ts.type_params {
+                collect_identifiers_from_type_param(type_param, output);
+            }
+            for declaration in &ts.args {
+                collect_identifiers_from_declaration(declaration, output);
+            }
+            collect_identifiers_from_expression(&ts.claim, output);
+            if let Some(body) = &ts.body {
+                collect_identifiers_from_body(body, output);
+            }
+        }
+        StatementInfo::Claim(cs) => {
+            collect_identifiers_from_expression(&cs.claim, output);
+        }
+        StatementInfo::Type(ts) => {
+            for type_param in &ts.type_params {
+                collect_identifiers_from_type_param(type_param, output);
+            }
+            collect_identifiers_from_expression(&ts.type_expr, output);
+        }
+        StatementInfo::ForAll(fas) => {
+            for declaration in &fas.quantifiers {
+                collect_identifiers_from_declaration(declaration, output);
+            }
+            collect_identifiers_from_body(&fas.body, output);
+        }
+        StatementInfo::If(is) => {
+            collect_identifiers_from_expression(&is.condition, output);
+            collect_identifiers_from_body(&is.body, output);
+            if let Some(else_body) = &is.else_body {
+                collect_identifiers_from_body(else_body, output);
+            }
+        }
+        StatementInfo::VariableSatisfy(vss) => {
+            for type_param in &vss.type_params {
+                collect_identifiers_from_type_param(type_param, output);
+            }
+            for declaration in &vss.declarations {
+                collect_identifiers_from_declaration(declaration, output);
+            }
+            collect_identifiers_from_expression(&vss.condition, output);
+        }
+        StatementInfo::FunctionSatisfy(fss) => {
+            for type_param in &fss.type_params {
+                collect_identifiers_from_type_param(type_param, output);
+            }
+            for declaration in &fss.declarations {
+                collect_identifiers_from_declaration(declaration, output);
+            }
+            collect_identifiers_from_expression(&fss.condition, output);
+            if let Some(body) = &fss.body {
+                collect_identifiers_from_body(body, output);
+            }
+        }
+        StatementInfo::Structure(ss) => {
+            for type_param in &ss.type_params {
+                collect_identifiers_from_type_param(type_param, output);
+            }
+            for (_, field_type, _) in &ss.fields {
+                collect_identifiers_from_expression(field_type, output);
+            }
+            if let Some(constraint) = &ss.constraint {
+                collect_identifiers_from_expression(constraint, output);
+            }
+            if let Some(body) = &ss.body {
+                collect_identifiers_from_body(body, output);
+            }
+        }
+        StatementInfo::Inductive(is) => {
+            for type_param in &is.type_params {
+                collect_identifiers_from_type_param(type_param, output);
+            }
+            for (_, constructor, _) in &is.constructors {
+                if let Some(constructor) = constructor {
+                    collect_identifiers_from_expression(constructor, output);
+                }
+            }
+        }
+        StatementInfo::Attributes(as_) => {
+            for type_param in &as_.type_params {
+                collect_identifiers_from_type_param(type_param, output);
+            }
+            collect_identifiers_from_body(&as_.body, output);
+        }
+        StatementInfo::Numerals(ns) => {
+            collect_identifiers_from_expression(&ns.type_expr, output);
+        }
+        StatementInfo::Match(ms) => {
+            collect_identifiers_from_expression(&ms.scrutinee, output);
+            for (pattern, body) in &ms.cases {
+                collect_identifiers_from_expression(pattern, output);
+                collect_identifiers_from_body(body, output);
+            }
+        }
+        StatementInfo::Typeclass(ts) => {
+            for extend in &ts.extends {
+                collect_identifiers_from_expression(extend, output);
+            }
+            for (_, constant_type, _) in &ts.constants {
+                collect_identifiers_from_expression(constant_type, output);
+            }
+            for condition in &ts.conditions {
+                for declaration in &condition.args {
+                    collect_identifiers_from_declaration(declaration, output);
+                }
+                collect_identifiers_from_expression(&condition.claim, output);
+            }
+        }
+        StatementInfo::Instance(is) => {
+            for type_param in &is.type_params {
+                collect_identifiers_from_type_param(type_param, output);
+            }
+            collect_identifiers_from_expression(&is.typeclass, output);
+            if let Some(definitions) = &is.definitions {
+                collect_identifiers_from_body(definitions, output);
+            }
+            if let Some(body) = &is.body {
+                collect_identifiers_from_body(body, output);
+            }
+        }
+        StatementInfo::Destructuring(ds) => {
+            collect_identifiers_from_expression(&ds.function, output);
+            collect_identifiers_from_expression(&ds.value, output);
+            if let Some(body) = &ds.body {
+                collect_identifiers_from_body(body, output);
+            }
+        }
+        StatementInfo::DocComment(_) => {}
+    }
+}
+
+/// Collects every identifier name a statement references (excluding declared
+/// names and import statements). Used by the loader when building
+/// declaration-only views for cycle-breaking interfaces.
+pub fn collect_identifiers_from_statement(statement: &Statement) -> HashSet<String> {
+    let mut output = HashSet::new();
+    collect_identifiers_from_statement_inner(statement, &mut output);
+    output
+}
+
 fn collect_dependencies_from_type_param(
     type_param: &TypeParamExpr,
     output: &mut DependencyCollector,

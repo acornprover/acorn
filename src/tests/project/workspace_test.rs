@@ -385,6 +385,55 @@ fn test_circular_imports() {
 }
 
 #[test]
+fn test_interface_cycle_breaks_through_declaration_view() {
+    // a/interface.ac imports b_mod; b_mod imports back from a's interface.
+    // The interface is a cycle-breaker: b_mod resolves `from a import a_fact`
+    // against the interface's declaration-only view while a is still loading.
+    let mut p = Project::new_mock();
+    p.mock(
+        "/mock/a/interface.ac",
+        "from b_mod import b_fact\nlet a_fact: Bool = true\n",
+    );
+    p.mock("/mock/a/impl.ac", "let a_fact: Bool = true\n");
+    p.mock(
+        "/mock/b_mod.ac",
+        "from a import a_fact\nlet b_fact: Bool = true\nlet b_uses_a: Bool = a_fact\n",
+    );
+    p.expect_ok("b_mod");
+    p.expect_ok("a");
+}
+
+#[test]
+fn test_interface_cycle_keeps_non_interface_cycles_errors() {
+    // A genuine module-level cycle with no interface must still error.
+    let mut p = Project::new_mock();
+    p.mock("/mock/x.ac", "import y");
+    p.mock("/mock/y.ac", "import x");
+    p.expect_module_err("x");
+}
+
+#[test]
+fn test_interface_cycle_with_declaration_dependency_errors() {
+    // a's interface declaration depends on a name from the cycle member
+    // (a_fact = b_fact), which the declaration-only view cannot resolve:
+    // that is a true declaration-level cycle and must remain an error.
+    let mut p = Project::new_mock();
+    p.mock(
+        "/mock/a/interface.ac",
+        "from b_mod import b_fact\nlet a_fact: Bool = b_fact\n",
+    );
+    p.mock(
+        "/mock/a/impl.ac",
+        "from b_mod import b_fact\nlet a_fact: Bool = b_fact\n",
+    );
+    p.mock(
+        "/mock/b_mod.ac",
+        "from a import a_fact\nlet b_uses_a: Bool = a_fact\n",
+    );
+    p.expect_module_err("b_mod");
+}
+
+#[test]
 fn test_self_import() {
     let mut p = Project::new_mock();
     p.mock("/mock/a.ac", "import a");

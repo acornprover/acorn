@@ -95,6 +95,16 @@ pub struct Project {
     // Targets that should be elaborated but not proved.
     surface_check_targets: HashSet<ModuleDescriptor>,
 
+    // The modules currently being loaded by the depth-first `load_module`
+    // (the "load stack"). Re-entrant loads of a module on this stack are
+    // import cycles; package interfaces on the stack break cycles through
+    // their declaration-only views.
+    load_stack: Vec<ModuleId>,
+
+    // Modules whose declaration-only views are currently being built. Used to
+    // detect true declaration-level cycles when building cycle-breaking views.
+    declaration_views_in_progress: HashSet<ModuleId>,
+
     // Project-root-relative directories that check mode elaborates without proof search.
     surface_check_dirs: Vec<PathBuf>,
 
@@ -839,6 +849,11 @@ impl ParallelProjectLoader {
             else {
                 break;
             };
+            // A job whose module was already loaded through the cycle-breaking
+            // fallback is already counted complete; skip it.
+            if self.jobs[job_index].parsed.is_none() {
+                continue;
+            }
             let Some(sender) = &self.job_tx else {
                 break;
             };
@@ -858,6 +873,78 @@ impl ParallelProjectLoader {
                 return Ok(None);
             }
             if self.active_jobs == 0 && self.ready.is_empty() {
+                // Deadlock: the remaining jobs form a dependency cycle. A cycle
+                // that passes through a package interface can be broken by
+                // loading the interface (and with it the whole cycle) through the
+                // regular depth-first loader, which resolves re-entrant loads of
+                // the interface against its declaration-only view.
+                let interface_index = self.jobs.iter().position(|job| {
+                    job.parsed.is_some()
+                        && project
+                            .path_from_descriptor(&job.descriptor)
+                            .ok()
+                            .is_some_and(|path| {
+                                project.package_role_for_path(&path) == PackageRole::Interface
+                            })
+                });
+                if let Some(index) = interface_index {
+                    let descriptor = self.jobs[index].descriptor.clone();
+                    if let Err(error) = project.load_module(&descriptor, false) {
+                        project.modules[self.jobs[index].module_id.get() as usize]
+                            .load_error(Token::empty().error(&error.to_string()));
+                    }
+                    // Mark every job whose module is now loaded as completed and
+                    // make its dependents ready.
+                    let mut progress = false;
+                    for job_index in 0..self.jobs.len() {
+                        if self.jobs[job_index].parsed.is_none() {
+                            continue;
+                        }
+                        let state = project.get_module_by_id(self.jobs[job_index].module_id);
+                        if !matches!(state, LoadState::Ok(_) | LoadState::Error(_)) {
+                            continue;
+                        }
+                        self.jobs[job_index].parsed = None;
+                        self.completed_jobs += 1;
+                        // Interfaces loaded through the fallback bypass the worker
+                        // result path, so validate their packages here.
+                        let descriptor = self.jobs[job_index].descriptor.clone();
+                        if project
+                            .path_from_descriptor(&descriptor)
+                            .ok()
+                            .is_some_and(|path| {
+                                project.package_role_for_path(&path) == PackageRole::Interface
+                            })
+                        {
+                            if let Err(error) =
+                                project.validate_package_implementations(&descriptor)
+                            {
+                                project.modules[self.jobs[job_index].module_id.get() as usize]
+                                    .load_error(error);
+                            }
+                        }
+                        // Only push dependents that still have pending work; a
+                        // dependent whose module was already loaded through the
+                        // cycle-breaking fallback is already counted complete.
+                        for dependent in &self.dependents[job_index] {
+                            self.remaining_dependencies[*dependent] -= 1;
+                            if self.remaining_dependencies[*dependent] == 0
+                                && self.jobs[*dependent].parsed.is_some()
+                            {
+                                self.ready.push(*dependent);
+                            }
+                        }
+                        progress = true;
+                    }
+                    if progress {
+                        self.enqueue_available(project);
+                        let work = project.take_lowered_modules_for_target_set(target_set);
+                        if !work.is_empty() {
+                            return Ok(Some(work));
+                        }
+                        continue;
+                    }
+                }
                 self.finish_workers();
                 let module_id = self
                     .jobs
@@ -902,7 +989,9 @@ impl ParallelProjectLoader {
 
             for dependent in &self.dependents[result.index] {
                 self.remaining_dependencies[*dependent] -= 1;
-                if self.remaining_dependencies[*dependent] == 0 {
+                if self.remaining_dependencies[*dependent] == 0
+                    && self.jobs[*dependent].parsed.is_some()
+                {
                     self.ready.push(*dependent);
                 }
             }
@@ -1637,6 +1726,8 @@ impl Project {
             dependency_load_errors: HashMap::new(),
             targets: HashSet::new(),
             surface_check_targets: HashSet::new(),
+            load_stack: Vec::new(),
+            declaration_views_in_progress: HashSet::new(),
             surface_check_dirs,
             build_cache: Arc::new(build_cache),
             cache_load_time,
@@ -2390,7 +2481,20 @@ impl Project {
             )));
         };
         match self.get_module_by_id(module_id) {
-            LoadState::Loading => Err(ImportError::Circular(module_id)),
+            LoadState::Loading => {
+                // A module that is still loading can satisfy imports through its
+                // declaration-only view when it is part of an interface-broken
+                // cycle (built by the cycle-break in load_module); any other
+                // loading module is a genuine cycle.
+                if self.modules[module_id.get() as usize]
+                    .declaration_export
+                    .is_some()
+                {
+                    Ok(module_id)
+                } else {
+                    Err(ImportError::Circular(module_id))
+                }
+            }
             LoadState::None | LoadState::Registered => {
                 if let Some(error) = self.dependency_load_errors.get(module_name) {
                     return Err(error.clone());
@@ -2424,7 +2528,16 @@ impl Project {
     }
 
     pub fn get_module_export(&self, module_id: ModuleId) -> Option<&ModuleExport> {
-        Some(self.get_loaded_module_by_id(module_id)?.export.as_ref())
+        match self.get_loaded_module_by_id(module_id) {
+            Some(loaded) => Some(loaded.export.as_ref()),
+            // A still-loading module in an interface-broken cycle exposes its
+            // declaration-only view.
+            None if matches!(self.get_module_by_id(module_id), LoadState::Loading) => self
+                .modules
+                .get(module_id.get() as usize)
+                .and_then(|module| module.declaration_export.as_deref()),
+            None => None,
+        }
     }
 
     pub fn get_lowered_module(&self, module_id: ModuleId) -> Option<&LoweredModule> {
@@ -3670,6 +3783,181 @@ impl Project {
             .map(|(descriptor, &module_id)| (descriptor, module_id))
     }
 
+    // Whether the given module is a package interface.
+    fn module_is_package_interface(&self, module_id: ModuleId) -> bool {
+        self.package_role_for_module(module_id) == PackageRole::Interface
+    }
+
+    /// Builds (or returns) the declaration-only view of a module that is part of
+    /// an import cycle broken by a package interface.
+    ///
+    /// Package interfaces break import cycles: a re-entrant load of a module
+    /// that is still loading resolves against this view instead of failing with
+    /// a circular-import error. Interfaces contain declarations only (no proof
+    /// bodies); for implementation modules the view is produced by elaborating
+    /// the declarations with proof bodies stripped. Imports of cycle members
+    /// that cannot be satisfied yet are deferred, and declarations that
+    /// reference the deferred names are skipped (they are re-elaborated by the
+    /// module's full load once the cycle resolves). The view is stored on the
+    /// module and used until the module finishes loading.
+    fn ensure_declaration_view(&mut self, module_id: ModuleId) -> Result<(), ImportError> {
+        if self.modules[module_id.get() as usize]
+            .declaration_export
+            .is_some()
+        {
+            return Ok(());
+        }
+        // Guard against true declaration-level cycles: interface A's view needs
+        // interface B's view needs A's view.
+        if self.declaration_views_in_progress.contains(&module_id) {
+            return Err(ImportError::NotFound(format!(
+                "declaration-level cycle through module '{}': its declarations depend on names that are themselves part of the import cycle",
+                self.modules[module_id.get() as usize].descriptor
+            )));
+        }
+        self.declaration_views_in_progress.insert(module_id);
+        let result = self.build_declaration_view(module_id);
+        self.declaration_views_in_progress.remove(&module_id);
+        result
+    }
+
+    fn build_declaration_view(&mut self, module_id: ModuleId) -> Result<(), ImportError> {
+        let descriptor = self.modules[module_id.get() as usize].descriptor.clone();
+        let path = self.path_from_descriptor(&descriptor)?;
+        let text =
+            read_source_text(&path, |path| self.read_file(path)).map_err(ImportError::NotFound)?;
+        let is_interface = self.package_role_for_path(&path) == PackageRole::Interface;
+        let mut parsed = ParsedModule::parse(descriptor.clone(), text, false).map_err(|error| {
+            ImportError::NotFound(format!(
+                "cannot parse module '{}' for cycle-breaking: {}",
+                descriptor, error
+            ))
+        })?;
+        if is_interface {
+            parsed.apply_interface_mode().map_err(|error| {
+                ImportError::NotFound(format!(
+                    "cannot load interface '{}' for cycle-breaking: {}",
+                    descriptor, error
+                ))
+            })?;
+        } else {
+            // For implementation modules the view contains declarations only:
+            // strip proof bodies and trust the declarations, as interfaces do.
+            for statement in &mut parsed.statements {
+                match &mut statement.statement {
+                    StatementInfo::Theorem(ts) => {
+                        ts.body = None;
+                        ts.trusted = true;
+                    }
+                    StatementInfo::FunctionSatisfy(fss) => fss.body = None,
+                    _ => {}
+                }
+            }
+        }
+        let usage_mode = self.config.usage_mode;
+        let export = self.build_declaration_export(module_id, parsed, usage_mode)?;
+        self.modules[module_id.get() as usize].declaration_export = Some(export);
+        Ok(())
+    }
+
+    /// Elaborates a module's declarations into a declaration-only export.
+    /// Imports whose targets are still loading (cycle members) are deferred so
+    /// the view can be produced while the cycle is unresolved; declarations that
+    /// reference the deferred names are skipped (their names are absent from the
+    /// view until the module's full load re-elaborates everything). A
+    /// declaration that fails for any other reason is a genuine error.
+    fn build_declaration_export(
+        &mut self,
+        module_id: ModuleId,
+        parsed: ParsedModule,
+        usage_mode: UsageMode,
+    ) -> Result<Arc<ModuleExport>, ImportError> {
+        let mut env = Environment::new(module_id);
+        if let Ok(prelude_id) = self.get_loaded_module_id_by_name("prelude") {
+            if let Some(prelude_bindings) = self.get_bindings(prelude_id) {
+                // Silently ignore errors when importing prelude.
+                let _ = env.bindings.import_prelude(prelude_bindings, self);
+                env.sync_current_binding_state();
+            }
+        }
+        // Names imported from deferred imports; declarations referencing them
+        // are skipped.
+        let mut deferred_import_names: HashSet<String> = HashSet::new();
+        for statement in &parsed.statements {
+            if let StatementInfo::Import(import) = &statement.statement {
+                let module_name = import
+                    .components
+                    .iter()
+                    .map(|component| component.text().to_string())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if let Some(_) = self.resolve_import_for_declaration_view(&module_name)? {
+                    if let Err(error) = env.add_statement(self, statement) {
+                        return Err(ImportError::NotFound(format!(
+                            "cannot build declaration-only view of module {}: {}",
+                            parsed.descriptor, error
+                        )));
+                    }
+                } else {
+                    // Defer this import: record the imported names so that
+                    // declarations depending on them are skipped too.
+                    for name in &import.names {
+                        deferred_import_names.insert(name.text().to_string());
+                    }
+                    if let Some(last_component) = import.components.last() {
+                        deferred_import_names.insert(last_component.text().to_string());
+                    }
+                }
+                continue;
+            }
+            if !deferred_import_names.is_empty()
+                && crate::loader::parsed_module::collect_identifiers_from_statement(statement)
+                    .iter()
+                    .any(|name| deferred_import_names.contains(name))
+            {
+                // This declaration depends on a deferred import; it is
+                // re-elaborated by the module's full load after the cycle
+                // resolves, so it is simply absent from the view.
+                continue;
+            }
+            if let Err(error) = env.add_statement(self, statement) {
+                return Err(ImportError::NotFound(format!(
+                    "cannot build declaration-only view of module {}: {}",
+                    parsed.descriptor, error
+                )));
+            }
+        }
+        let lowering = env.run_lowering_pass(self);
+        let bindings = env.export_bindings();
+        let export = ModuleExport::from_lowered(bindings, &lowering.module, usage_mode);
+        Ok(Arc::new(export))
+    }
+
+    /// Resolves an import for a declaration-only view build. Builds the target's
+    /// declaration view on demand when it is a cycle member (still loading);
+    /// returns None when the target cannot provide bindings right now (a true
+    /// declaration-level cycle), so the import is deferred.
+    fn resolve_import_for_declaration_view(
+        &mut self,
+        module_name: &str,
+    ) -> Result<Option<ModuleId>, ImportError> {
+        let canonical = self.canonicalize_name_descriptor(&ModuleDescriptor::name(module_name));
+        let Some(&module_id) = self.module_map.get(&canonical) else {
+            return Ok(None);
+        };
+        match self.get_module_by_id(module_id) {
+            LoadState::Ok(_) => Ok(Some(module_id)),
+            LoadState::Loading => {
+                if self.ensure_declaration_view(module_id).is_ok() {
+                    Ok(Some(module_id))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
     // Loads a module from cache if possible, or else from the filesystem.
     // Module names are a .-separated list where each one must be [a-z_].
     // Each component maps to a subdirectory, except the last one, which maps to a .ac file.
@@ -3694,8 +3982,28 @@ impl Project {
         // Check if this module is already known (pre-registered or loaded).
         let preassigned_id = if let Some(&module_id) = self.module_map.get(&descriptor) {
             match self.get_module_by_id(module_id) {
-                LoadState::Loading => return Err(ImportError::Circular(module_id)),
-                LoadState::Registered => {
+                LoadState::Loading if self.load_stack.contains(&module_id) => {
+                    // Re-entrant load: this module is already being loaded on the
+                    // current load stack, so this is an import cycle. A cycle
+                    // that passes through a package interface is broken: the
+                    // interface (and every module in the cycle) resolves against
+                    // declaration-only views, because interfaces have declarations
+                    // only, never proof bodies. Any other cycle is genuine and
+                    // stays an error.
+                    let breaks_cycle = self.module_is_package_interface(module_id)
+                        || self
+                            .load_stack
+                            .iter()
+                            .any(|&id| self.module_is_package_interface(id));
+                    if breaks_cycle {
+                        self.ensure_declaration_view(module_id)?;
+                        return Ok(module_id);
+                    }
+                    return Err(ImportError::Circular(module_id));
+                }
+                // Loading but not on the regular load stack: the state was set by
+                // the parallel loader's job preparation, so continue loading.
+                LoadState::Loading | LoadState::Registered => {
                     // Pre-registered but not loaded yet. Continue loading with this ID.
                     Some(module_id)
                 }
@@ -3736,17 +4044,23 @@ impl Project {
             id
         };
         self.module_map.insert(descriptor.clone(), module_id);
+        // Track this module on the load stack so re-entrant loads can be
+        // recognized as cycles (and cycle-breakers resolved). Popped before
+        // every return below.
+        self.load_stack.push(module_id);
 
         let package_role = self.package_role_for_path(&path);
         let mut parsed = match ParsedModule::parse(descriptor.clone(), text, strict) {
             Ok(parsed) => parsed,
             Err(error) => {
+                self.load_stack.pop();
                 self.modules[module_id.get() as usize].load_error(error);
                 return Ok(module_id);
             }
         };
         if package_role == PackageRole::Interface {
             if let Err(error) = parsed.apply_interface_mode() {
+                self.load_stack.pop();
                 self.modules[module_id.get() as usize].load_error(error);
                 return Ok(module_id);
             }
@@ -3802,6 +4116,7 @@ impl Project {
         ) {
             Ok(loaded) => loaded,
             Err(e) => {
+                self.load_stack.pop();
                 if e.circular.is_some() {
                     let err = Err(ImportError::Circular(module_id));
                     self.modules[module_id.get() as usize].load_error(e);
@@ -3811,6 +4126,7 @@ impl Project {
                 return Ok(module_id);
             }
         };
+        self.load_stack.pop();
         self.modules[module_id.get() as usize].load_ok(
             loaded.export,
             Some(loaded.lowered),
@@ -3871,6 +4187,13 @@ impl Project {
     pub fn get_bindings(&self, module_id: ModuleId) -> Option<&BindingMap> {
         if let LoadState::Ok(module) = self.get_module_by_id(module_id) {
             Some(&module.export.bindings)
+        } else if matches!(self.get_module_by_id(module_id), LoadState::Loading) {
+            // A still-loading module in an interface-broken cycle exposes its
+            // declaration-only view.
+            self.modules
+                .get(module_id.get() as usize)
+                .and_then(|module| module.declaration_export.as_ref())
+                .map(|export| &export.bindings)
         } else {
             None
         }

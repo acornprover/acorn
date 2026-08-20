@@ -42,6 +42,13 @@ pub struct Module {
     // A simple blake3 hash of just the file contents.
     // None before the module is loaded.
     pub hash: Option<blake3::Hash>,
+
+    // For package interfaces that break import cycles: the declaration-only
+    // export, built on demand when a re-entrant load hits this interface while
+    // it is still loading. Consumers of the interface import names from this
+    // view instead of failing with a circular-import error. Once the interface
+    // finishes loading, `state` becomes Ok and the full export is used.
+    pub declaration_export: Option<Arc<ModuleExport>>,
 }
 
 impl Module {
@@ -50,6 +57,7 @@ impl Module {
             descriptor: ModuleDescriptor::Anonymous,
             state: LoadState::None,
             hash: None,
+            declaration_export: None,
         }
     }
 
@@ -59,6 +67,7 @@ impl Module {
             descriptor,
             state: LoadState::Loading,
             hash: None,
+            declaration_export: None,
         }
     }
 
@@ -69,6 +78,7 @@ impl Module {
             descriptor,
             state: LoadState::Registered,
             hash: None,
+            declaration_export: None,
         }
     }
 
